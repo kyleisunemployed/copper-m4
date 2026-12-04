@@ -8,11 +8,20 @@ import {
   MODELS,
   type ModelId,
 } from "@/lib/ai/models";
-import { costUsd } from "@/lib/ai/pricing";
+import { startTracing } from "@/lib/ai/langfuse";
+import { costUsd, PRICING } from "@/lib/ai/pricing";
+import {
+  type LangfuseAgent,
+  type LangfuseGeneration,
+  type LangfuseSpan,
+  startObservation,
+} from "@langfuse/tracing";
 
 // Every model call in the app goes through this file, so each one is logged
 // with its tokens, cost and how long it took. The log goes to the terminal
 // running the app, as a line starting "[ai_calls]".
+// Module 5: each call is also a "generation" in Langfuse (lib/ai/langfuse.ts),
+// with its input, output, tokens, cost and time, inside the chat's trace.
 
 export class AiNotConfiguredError extends Error {
   constructor() {
@@ -28,7 +37,13 @@ export function isAiConfigured(): boolean {
 }
 
 /** Which module and feature made the call, for the ai_calls log. */
-export type CallInfo = { module: number; feature: string; model?: ModelId };
+export type CallInfo = {
+  module: number;
+  feature: string;
+  model?: ModelId;
+  /** Module 5: the Langfuse span this call belongs to (an agent, say). */
+  parent?: LangfuseAgent | LangfuseSpan;
+};
 
 // Omit that keeps generateText's "prompt or messages" union intact.
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
@@ -57,13 +72,84 @@ function google() {
   return createGoogleGenerativeAI({ apiKey: googleKey });
 }
 
-function languageModel(model: ModelId) {
+/** Google's own name for a model, like "gemini-3.5-flash-lite". */
+function googleId(model: ModelId): string {
   const entry = MODELS.find((m) => m.id === model);
-  const id =
-    entry && "googleId" in entry
-      ? entry.googleId
-      : model.slice("google/".length);
-  return google()(id);
+  return entry && "googleId" in entry
+    ? entry.googleId
+    : model.slice("google/".length);
+}
+
+function languageModel(model: ModelId) {
+  return google()(googleId(model));
+}
+
+/** Module 5: starts the Langfuse generation for one model call. */
+function startGeneration(
+  info: CallInfo,
+  model: ModelId,
+  input: unknown,
+): LangfuseGeneration {
+  startTracing();
+  const attributes = {
+    model: googleId(model),
+    input,
+    metadata: { module: info.module, feature: info.feature },
+  };
+  return info.parent
+    ? info.parent.startObservation(info.feature, attributes, {
+        asType: "generation",
+      })
+    : startObservation(info.feature, attributes, { asType: "generation" });
+}
+
+/** Module 5: ends it with the output, tokens and cost (or the error). */
+function endGeneration(
+  generation: LangfuseGeneration,
+  model: ModelId,
+  result:
+    | { ok: true; usage?: Usage; output?: unknown }
+    | { ok: false; error: unknown },
+): void {
+  if (!result.ok) {
+    generation
+      .update({
+        level: "ERROR",
+        statusMessage:
+          result.error instanceof Error
+            ? result.error.message
+            : String(result.error),
+      })
+      .end();
+    return;
+  }
+  const input = result.usage?.inputTokens ?? 0;
+  const output = result.usage?.outputTokens ?? 0;
+  const price = PRICING[model];
+  generation
+    .update({
+      output: result.output,
+      usageDetails: { input, output, total: input + output },
+      costDetails: {
+        input: (input * price.input) / 1_000_000,
+        output: (output * price.output) / 1_000_000,
+        total: costUsd(model, input, output),
+      },
+    })
+    .end();
+}
+
+/** What the model was given, for the trace. */
+function inputOf(options: {
+  instructions?: unknown;
+  system?: unknown;
+  messages?: unknown;
+  prompt?: unknown;
+}) {
+  return {
+    instructions: options.instructions ?? options.system,
+    messages: options.messages ?? options.prompt,
+  };
 }
 
 /** Prints one line per model call, so the cost and time are visible. */
@@ -95,25 +181,35 @@ function rowFor(info: CallInfo, model: ModelId, started: number) {
   };
 }
 
-async function tracked<T extends { usage: Usage }>(
+async function tracked<
+  T extends { usage: Usage; text?: string; output?: unknown },
+>(
   info: CallInfo,
+  input: unknown,
   run: (model: ModelId) => Promise<T>,
 ): Promise<T> {
   const model = info.model ?? defaultModel();
   const row = rowFor(info, model, performance.now());
+  const generation = startGeneration(info, model, input);
   try {
     const result = await run(model);
     await logCall(row(true, result.usage));
+    endGeneration(generation, model, {
+      ok: true,
+      usage: result.usage,
+      output: result.output ?? result.text,
+    });
     return result;
   } catch (error) {
     if (!(error instanceof AiNotConfiguredError)) await logCall(row(false));
+    endGeneration(generation, model, { ok: false, error });
     throw error;
   }
 }
 
 /** Generates text. Example: callText({ module: 3, feature: "support-answer" }, { prompt }) */
 export async function callText(info: CallInfo, options: TextOptions) {
-  return tracked(info, (model) =>
+  return tracked(info, inputOf(options), (model) =>
     generateText({ ...options, model: languageModel(model) }),
   );
 }
@@ -124,7 +220,7 @@ export async function callObject<Schema extends z.ZodType>(
   options: TextOptions & { schema: Schema },
 ) {
   const { schema, ...rest } = options;
-  const result = await tracked(info, (model) =>
+  const result = await tracked(info, inputOf(rest), (model) =>
     generateText({
       ...rest,
       model: languageModel(model),
@@ -145,6 +241,19 @@ export async function callEmbedMany(
   values: string[],
 ) {
   const started = performance.now();
+  // Module 5: traced as an embedding, inside whatever chat asked for it.
+  startTracing();
+  const embedding = info.parent
+    ? info.parent.startObservation(
+        info.feature,
+        { model: EMBEDDING_MODEL, input: values },
+        { asType: "embedding" },
+      )
+    : startObservation(
+        info.feature,
+        { model: EMBEDDING_MODEL, input: values },
+        { asType: "embedding" },
+      );
   // Google doesn't report tokens for embeddings, so tokens and cost are null.
   const log = (ok: boolean) =>
     logCall({
@@ -167,9 +276,13 @@ export async function callEmbedMany(
       },
     });
     await log(true);
+    embedding
+      .update({ output: `${result.embeddings.length} embedding(s)` })
+      .end();
     return result;
   } catch (error) {
     if (!(error instanceof AiNotConfiguredError)) await log(false);
+    embedding.update({ level: "ERROR", statusMessage: String(error) }).end();
     throw error;
   }
 }
@@ -187,11 +300,22 @@ type StreamOptions = DistributiveOmit<
 export function callStream(info: CallInfo, options: StreamOptions) {
   const model = info.model ?? defaultModel();
   const row = rowFor(info, model, performance.now());
+  const generation = startGeneration(info, model, inputOf(options));
   return streamText({
     ...options,
     model: languageModel(model),
-    onFinish: ({ totalUsage }) => logCall(row(true, totalUsage)),
-    onError: () => logCall(row(false)),
+    onFinish: ({ totalUsage, text }) => {
+      endGeneration(generation, model, {
+        ok: true,
+        usage: totalUsage,
+        output: text,
+      });
+      return logCall(row(true, totalUsage));
+    },
+    onError: ({ error }) => {
+      endGeneration(generation, model, { ok: false, error });
+      return logCall(row(false));
+    },
   });
 }
 

@@ -15,11 +15,20 @@
     "format": "prettier --write .",
     "start-module": "node scripts/start-module.mjs",
     "env:check": "node scripts/check-env.mjs",
-    "embed-docs": "node scripts/embed-docs.mjs"
+    "embed-docs": "node scripts/embed-docs.mjs",
+    "eval": "vitest run --config vitest.evals.config.mts",
+    "eval:report": "node scripts/eval-report.mjs"
   },
   "dependencies": {
     "@ai-sdk/google": "4.0.93",
     "@hookform/resolvers": "5.9.1",
+    "@langfuse/client": "6.2.0",
+    "@langfuse/core": "6.2.0",
+    "@langfuse/otel": "6.2.0",
+    "@langfuse/tracing": "6.2.0",
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/context-async-hooks": "2.12.1",
+    "@opentelemetry/sdk-trace-node": "2.12.1",
     "@streamdown/cjk": "1.0.4",
     "@streamdown/code": "2.0.0",
     "@streamdown/math": "1.0.3",

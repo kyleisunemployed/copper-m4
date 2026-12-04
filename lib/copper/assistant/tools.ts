@@ -320,3 +320,12 @@ export function refundAgentTools(desk: Desk) {
     }),
   };
 }
+
+/**
+ * Module 5: the single support agent's tools. Everything Copper and the
+ * Refund agent can do, minus the handoffs: there's no one to hand off to.
+ */
+export function supportAgentTools(desk: Desk) {
+  const { get_orders, request_refund } = refundAgentTools(desk);
+  return { ...copperTools, get_orders, request_refund };
+}
