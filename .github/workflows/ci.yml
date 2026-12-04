@@ -23,3 +23,75 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  # Module 5: the golden-set evals, on every pull request. Runs Ask Copper on
+  # each golden question twice (two agents, then one support agent), has the
+  # AI judge grade every reply, and sends the traces and scores to Langfuse.
+  # Fails when the two-agent setup we ship passes under 80% of the cases, so
+  # with branch protection the pull request can't merge. The scores show on
+  # the pull request three ways: the "Eval scores" check, a comment, and this
+  # job's summary.
+  evals:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    env:
+      GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      LANGFUSE_BASE_URL: ${{ secrets.LANGFUSE_BASE_URL }}
+      EVAL_MIN_PASS_RATE: "0.8"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Check the keys are set (repo Settings > Secrets and variables > Actions)
+        run: |
+          missing=""
+          for name in GOOGLE_GENERATIVE_AI_API_KEY LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_BASE_URL; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Add these Actions secrets:$missing"
+            exit 1
+          fi
+      - name: Run the golden-set evals (multi agent, then single agent)
+        id: evals
+        run: npm run eval
+      - name: Build the report
+        if: always()
+        run: npm run eval:report
+      - name: Show the scores as a check on the pull request
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.evals.outcome }}
+        run: |
+          conclusion=$([ "$OUTCOME" = "success" ] && echo success || echo failure)
+          jq -n --arg sha "${{ github.event.pull_request.head.sha }}" \
+                --arg conclusion "$conclusion" \
+                --arg title "$(cat eval-title.txt)" \
+                --rawfile summary eval-report.md \
+            '{name: "Eval scores", head_sha: $sha, status: "completed", conclusion: $conclusion, output: {title: $title, summary: $summary}}' \
+          | gh api "repos/${{ github.repository }}/check-runs" --method POST --input - > /dev/null
+      - name: Comment the scores on the pull request
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" \
+            --body-file eval-report.md --edit-last --create-if-none
+      - name: Keep the raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: eval-results/
+          if-no-files-found: ignore

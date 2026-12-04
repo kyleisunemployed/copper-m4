@@ -44,3 +44,8 @@ next-env.d.ts
 .grading/
 .vitest-cache/
 
+
+# Module 5: eval results (made by npm run eval)
+/eval-results/
+/eval-report.md
+/eval-title.txt

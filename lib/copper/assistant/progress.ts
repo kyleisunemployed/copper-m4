@@ -29,12 +29,27 @@ export type HandoffStep = { type: "handoff"; from: Agent; to: Agent };
 
 export type Step = ThinkingStep | ToolStep | HandoffStep;
 
+/** Module 5: one agent with every tool, or Copper plus the Refund agent. */
+export type AgentMode = "single" | "multi";
+
+/** Module 5: what one turn cost, across every model call in it. */
+export type TurnUsage = {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  latencyMs: number;
+};
+
 export type Progress = {
   steps: Step[];
   reply: string;
   status: "working" | "done" | "error";
   /** Who wrote the reply. Copper unless set. */
   agent?: Agent;
+  /** Module 5: which setup answered, its Langfuse trace, and its cost. */
+  mode?: AgentMode;
+  traceId?: string;
+  usage?: TurnUsage;
 };
 
 /** Every tool call in an answer, in order. */

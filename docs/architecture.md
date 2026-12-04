@@ -171,3 +171,29 @@ the tests and a golden-set evaluation with an AI judge run in GitHub Actions
 on every pull request, with `main` protected; every AI call is traced in
 Langfuse; and one support agent that does everything is compared with the two
 agents on the same golden set. Langfuse is the only eval and monitoring tool.
+
+## Module 5: safe to ship (CI, Langfuse tracing, evals, single vs multi agent)
+
+**Summary:** Ask Copper can't reach `main` without passing its tests and a
+golden-set eval graded by an AI judge. Every chat is traced in Langfuse, and
+the same evals compare the two-agent setup with one support agent.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Tracing | `lib/ai/langfuse.ts`, `lib/ai/call.ts`, `lib/copper/assistant/ask.ts` | Each chat turn is one Langfuse trace (`ask-copper (multi-agent)` or `(single-agent)`): a span per agent (Copper, Refund agent or Support agent), a span per tool call, a generation per model call with tokens and cost, and an embedding span for `search_docs`. Off without the three `LANGFUSE_*` keys |
+| Single agent | `SUPPORT_AGENT_INSTRUCTIONS`, `supportAgentTools` | One support agent with every tool and no handoff. `AGENT_MODE=single` (or `mode: "single"`) switches to it; two agents is the default |
+| Golden set | `evals/golden-set.ts` | 15 customer questions (products, docs, refunds, safety), each with criteria for a good reply and the tools it must or mustn't call |
+| Graders | `evals/grade.ts` | Code checks the tools; the AI judge (Gemini, `eval-judge`) checks each criterion. A case passes only if both do |
+| Eval runner | `evals/run.ts`, `evals/ask-copper.eval.ts` (`npm run eval`) | Runs the golden set on both setups as Langfuse experiments on the `ask-copper-golden` dataset, with scores `passed`, `judge_score`, `tools_correct`, `cost_usd`, `latency_s` per case and `pass_rate`, `avg_cost_usd`, `avg_latency_s` per run |
+| Report | `scripts/eval-report.mjs` (`npm run eval:report`) | The single vs multi table and every case, for the pull request |
+| CI | `.github/workflows/ci.yml` | `check` (lint, typecheck, tests, build on 3 OSes) on every push and PR; `evals` on every PR, which fails under an 80% multi-agent pass rate and posts the "Eval scores" check and a PR comment |
+| AI calls | `lib/ai/call.ts` (5, `support-agent`), (5, `eval-judge`) | The single agent's replies, and the judge's verdicts. Gemini Flash-Lite, a fraction of a cent each |
+
+**Data flow:** pull request → GitHub Actions `evals` → `askCopper` on each golden case (both setups) → Gemini → judge → scores and traces in Langfuse → report on the pull request. In the app: chat → `askCopper` → trace in Langfuse.
+
+**Decisions and trade-offs:** The judge sees the tool results and grades
+facts against them, not its own knowledge, so it doesn't punish answers that
+match the company's data. Tools are checked by code because that never
+flakes. Only the setup we ship (two agents) blocks a merge; the single agent
+is measured so the two can be compared. Keys live in the repo's Actions
+secrets and in `.env.local`, never in code.
